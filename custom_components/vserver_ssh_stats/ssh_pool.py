@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import secrets
 import threading
 import time
 from dataclasses import dataclass, field
@@ -23,6 +24,21 @@ _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_IDLE_TIMEOUT = 15 * 60.0
 DEFAULT_KEEPALIVE_INTERVAL = 30
+
+# The password digest only has to tell credential sets apart inside this
+# process, so a random per-process salt with a key-derivation function is
+# enough: the digest is useless outside the running instance.
+_PASSWORD_DIGEST_SALT = secrets.token_bytes(16)
+_PASSWORD_DIGEST_ITERATIONS = 20_000
+
+
+def _password_digest(password: str) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        _PASSWORD_DIGEST_SALT,
+        _PASSWORD_DIGEST_ITERATIONS,
+    ).hex()
 
 
 def build_connection_key(
@@ -35,12 +51,11 @@ def build_connection_key(
 ) -> tuple[Hashable, ...]:
     """Return a pool key that changes whenever the credentials change.
 
-    The password is only stored as a digest so the key never holds a secret.
+    The password is only stored as a salted PBKDF2 digest, so the key never
+    holds a secret.
     """
 
-    password_digest = (
-        hashlib.sha256(password.encode("utf-8")).hexdigest() if password else None
-    )
+    password_digest = _password_digest(password) if password else None
     return (
         str(host),
         int(port),

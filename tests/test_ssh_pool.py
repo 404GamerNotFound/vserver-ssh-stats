@@ -183,9 +183,11 @@ def test_concurrent_first_use_creates_a_single_connection() -> None:
 
 
 def test_connection_key_never_contains_the_password() -> None:
-    key = _load_pool_module().build_connection_key("h", 22, "u", "s3cret", None, None)
+    module = _load_pool_module()
+    key = module.build_connection_key("h", 22, "u", "s3cret", None, None)
     assert "s3cret" not in repr(key)
-    assert key != _load_pool_module().build_connection_key("h", 22, "u", "other", None, None)
+    assert key == module.build_connection_key("h", 22, "u", "s3cret", None, None)
+    assert key != module.build_connection_key("h", 22, "u", "other", None, None)
 
 
 class FakeCollectorChannel:
