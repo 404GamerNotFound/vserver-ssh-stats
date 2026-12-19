@@ -185,7 +185,7 @@ Entity IDs depend on the Home Assistant entity registry and the configured serve
 - `sensor.<name>_swap_total` - Total swap in GiB.
 - `sensor.<name>_disk` - Root disk usage in percent.
 - `sensor.<name>_disk_capacity_total` - Total detected disk capacity in GiB.
-- `sensor.<name>_disk_io_read` and `sensor.<name>_disk_io_write` - Disk I/O rates in B/s.
+- `sensor.<name>_disk_i_o_read` and `sensor.<name>_disk_i_o_write` - Disk I/O rates in B/s.
 - `sensor.<name>_network_in` and `sensor.<name>_network_out` - Network throughput in B/s.
 - `sensor.<name>_uptime` - Uptime in seconds.
 - `sensor.<name>_temperature` - Temperature in °C when available.
@@ -199,7 +199,7 @@ Entity IDs depend on the Home Assistant entity registry and the configured serve
 
 ### Diagnostic Sensors
 
-- `sensor.<name>_ssh_connect_time` - SSH connection setup time in ms.
+- `sensor.<name>_ssh_connect_time` - SSH latency in ms: the full handshake time when a new connection is opened, otherwise the channel-open round trip on the reused connection (`ssh_connection_reused` in the coordinator data and diagnostics shows which).
 - `sensor.<name>_collection_time` - Fast base collection runtime in ms.
 - `sensor.<name>_collection_error` - Last collector error text.
 - `sensor.<name>_last_collection_failed` - Whether the last collection failed.

@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 
 from . import DOMAIN
 
-TO_REDACT = {"host", "username", "password", "key"}
+TO_REDACT = {"host", "username", "password", "key", "mac_addresses"}
 
 
 def _load_servers(entry: ConfigEntry) -> list[dict[str, Any]]:

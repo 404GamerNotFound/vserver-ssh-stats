@@ -1267,10 +1267,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        # Local import: keeps __init__ free of module-level sibling imports.
+        from .ssh_pool import connection_pool
+
         for server in servers:
             host = server.get("host")
             if not host:
                 continue
+            await hass.async_add_executor_job(
+                connection_pool.close_host, host, server.get("port", 22)
+            )
             for suffix in ISSUE_SUFFIXES:
                 ir.async_delete_issue(hass, DOMAIN, f"{host}_{suffix}")
     return unload_ok
