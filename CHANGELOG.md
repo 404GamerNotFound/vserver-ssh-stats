@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- Collectors now reuse one authenticated SSH connection per server (with keepalive) and open a new channel per run instead of a full SSH handshake on every poll. Broken or idle connections are replaced transparently; opening the channel is retried once on a fresh connection, so no command runs twice. Connections are closed when the entry is unloaded. `sensor.<name>_ssh_connect_time` reports the handshake time for new connections and the channel-open round trip for reused ones.
+- Collector stdout and stderr are now drained concurrently, so a chatty stderr can no longer stall a poll until the command timeout.
+- Rate, rolling-average, energy, and process-peak caches are now keyed by host and port, so servers sharing an IP behind NAT no longer mix their values.
+- Fixed the reauthentication flow never starting: the base collector dropped the `collection_error_is_auth` flag, so repeated authentication or host-key failures were not recognized.
+- Diagnostics now redact MAC addresses.
+- Fixed the documented disk I/O entity IDs (`sensor.<name>_disk_i_o_read`/`_disk_i_o_write`).
 - Fixed releases shipping a stale `manifest.json` version (e.g. tag `v1.5.12`
   containing `1.4.81`), which made Home Assistant and HACS show an update that
   could never be installed (#210). The release workflow now stamps the version

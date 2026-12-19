@@ -18,6 +18,7 @@ from .net_cache import (
     RollingAverageCache,
 )
 from .remote_script import REMOTE_SCRIPT
+from .ssh_pool import build_connection_key, connection_pool
 from .ssh_security import SSHHostKeyError, configure_pinned_host_keys
 from .util import (
     DEFAULT_COMMAND_TIMEOUT,
@@ -38,6 +39,7 @@ mem_rolling_average_cache = RollingAverageCache(window_seconds=300.0)
 
 DEFAULT_PORT_CHECK_TIMEOUT = 3
 MAX_CUSTOM_COMMAND_OUTPUT = 16 * 1024
+MAX_COLLECTOR_STDERR = 64 * 1024
 
 
 def _read_custom_command_channel(
@@ -86,6 +88,56 @@ def _read_custom_command_channel(
     )
 
 
+def _read_collector_channel(
+    channel: Any,
+    command_timeout: int,
+) -> tuple[str, str, int]:
+    """Drain stdout and stderr concurrently so neither stream can stall the other.
+
+    ``command_timeout`` is an inactivity timeout, matching the previous
+    blocking reads: it restarts whenever the remote side sends data.
+    """
+
+    stdout_chunks: list[bytes] = []
+    stderr_data = bytearray()
+    deadline = time.monotonic() + command_timeout
+    while True:
+        read_data = False
+        while channel.recv_ready():
+            chunk = channel.recv(32768)
+            if not chunk:
+                break
+            read_data = True
+            stdout_chunks.append(chunk)
+        while channel.recv_stderr_ready():
+            chunk = channel.recv_stderr(32768)
+            if not chunk:
+                break
+            read_data = True
+            remaining = MAX_COLLECTOR_STDERR - len(stderr_data)
+            if remaining > 0:
+                stderr_data.extend(chunk[:remaining])
+        if channel.exit_status_ready() and not (
+            channel.recv_ready() or channel.recv_stderr_ready()
+        ):
+            break
+        now = time.monotonic()
+        if read_data:
+            deadline = now + command_timeout
+        elif now >= deadline:
+            raise TimeoutError(
+                f"Remote collector command timed out after {command_timeout} seconds"
+            )
+        else:
+            time.sleep(0.01)
+
+    return (
+        b"".join(stdout_chunks).decode("utf-8", "ignore"),
+        stderr_data.decode("utf-8", "ignore"),
+        channel.recv_exit_status(),
+    )
+
+
 def _run_ssh(
     host: str,
     username: str,
@@ -98,43 +150,61 @@ def _run_ssh(
     command_timeout: int,
     host_key_fingerprints: object,
 ) -> tuple[str, Dict[str, float]]:
-    ssh = paramiko.SSHClient()
-    configure_pinned_host_keys(ssh, host_key_fingerprints)
-    started = time.monotonic()
-    ssh.connect(
-        hostname=host,
-        port=port,
-        username=username,
-        password=password,
-        key_filename=key,
-        timeout=connect_timeout,
-        banner_timeout=connect_timeout,
-        auth_timeout=connect_timeout,
+    """Run one collector command on a pooled (reused) SSH connection."""
+
+    pool_key = build_connection_key(
+        host, port, username, password, key, host_key_fingerprints
     )
-    connected = time.monotonic()
-    try:
-        stdin, stdout, stderr = ssh.exec_command(cmd, timeout=command_timeout)
-        if stdin_data is not None:
-            stdin.write(stdin_data)
-            stdin.flush()
-            stdin.channel.shutdown_write()
+
+    def _connect() -> paramiko.SSHClient:
+        ssh = paramiko.SSHClient()
+        configure_pinned_host_keys(ssh, host_key_fingerprints)
         try:
-            out = stdout.read().decode("utf-8", "ignore")
-            err = stderr.read().decode("utf-8", "ignore")
-            status = stdout.channel.recv_exit_status()
+            ssh.connect(
+                hostname=host,
+                port=port,
+                username=username,
+                password=password,
+                key_filename=key,
+                timeout=connect_timeout,
+                banner_timeout=connect_timeout,
+                auth_timeout=connect_timeout,
+            )
+        except Exception:
+            ssh.close()
+            raise
+        return ssh
+
+    started = time.monotonic()
+    client, channel, connect_ms, reused = connection_pool.open_channel(pool_key, _connect)
+    try:
+        try:
+            channel.settimeout(command_timeout)
+            channel.exec_command(cmd)
+            if stdin_data is not None:
+                channel.sendall(stdin_data.encode("utf-8"))
+                channel.shutdown_write()
+            out, err, status = _read_collector_channel(channel, command_timeout)
         except socket.timeout as err:
             raise TimeoutError(
                 f"Remote collector command timed out after {command_timeout} seconds"
             ) from err
-        if status != 0 and not out:
-            raise RuntimeError(err.strip() or f"Remote collector exited with status {status}")
-        finished = time.monotonic()
-        return out, {
-            "connect_time_ms": (connected - started) * 1000,
-            "collection_time_ms": (finished - started) * 1000,
-        }
-    finally:
-        ssh.close()
+        finally:
+            with contextlib.suppress(Exception):
+                channel.close()
+    except Exception:
+        # A failed or timed-out command may leave the connection wedged.
+        connection_pool.discard(pool_key, client)
+        raise
+    connection_pool.release(pool_key, client)
+    if status != 0 and not out:
+        raise RuntimeError(err.strip() or f"Remote collector exited with status {status}")
+    finished = time.monotonic()
+    return out, {
+        "connect_time_ms": connect_ms,
+        "collection_time_ms": (finished - started) * 1000,
+        "ssh_connection_reused": reused,
+    }
 
 
 def _run_custom_command(
@@ -795,11 +865,13 @@ async def async_sample(
         }
     port_checks = await port_check_task
     now = time.time()
+    # Key per host *and* port: several servers can share one IP behind NAT.
+    cache_key = f"{host}:{port}"
 
     cpu_value = _safe_float(data.get("cpu"))
     mem_value = _safe_float(data.get("mem"))
-    cpu_avg_5m_raw = cpu_rolling_average_cache.compute(host, cpu_value, now)
-    mem_avg_5m_raw = mem_rolling_average_cache.compute(host, mem_value, now)
+    cpu_avg_5m_raw = cpu_rolling_average_cache.compute(cache_key, cpu_value, now)
+    mem_avg_5m_raw = mem_rolling_average_cache.compute(cache_key, mem_value, now)
     cpu_avg_5m = round(cpu_avg_5m_raw, 1) if cpu_avg_5m_raw is not None else None
     mem_avg_5m = round(mem_avg_5m_raw, 1) if mem_avg_5m_raw is not None else None
 
@@ -809,7 +881,7 @@ async def async_sample(
         _LOGGER.debug("Missing RX/TX stats for host %s", host)
         net_in = net_out = None
     else:
-        net_in_raw, net_out_raw = net_cache.compute(host, rx, tx, now)
+        net_in_raw, net_out_raw = net_cache.compute(cache_key, rx, tx, now)
         net_in = round(net_in_raw, 2)
         net_out = round(net_out_raw, 2)
 
@@ -819,7 +891,7 @@ async def async_sample(
         disk_io_read = disk_io_write = None
     else:
         read_raw, write_raw = disk_io_cache.compute(
-            host, disk_read_bytes, disk_write_bytes, now
+            cache_key, disk_read_bytes, disk_write_bytes, now
         )
         disk_io_read = round(read_raw, 2)
         disk_io_write = round(write_raw, 2)
@@ -834,7 +906,7 @@ async def async_sample(
         if not iface_name or iface_rx is None or iface_tx is None:
             continue
         iface_in_raw, iface_out_raw = interface_net_cache.compute(
-            f"{host}::{iface_name}", iface_rx, iface_tx, now
+            f"{cache_key}::{iface_name}", iface_rx, iface_tx, now
         )
         network_interfaces.append(
             {
@@ -863,7 +935,7 @@ async def async_sample(
 
     energy_uj = _safe_int(data.get("energy_uj"))
     energy_range = _safe_int(data.get("energy_range_uj"))
-    energy_total_kwh_raw = energy_cache.compute(host, energy_uj, energy_range)
+    energy_total_kwh_raw = energy_cache.compute(cache_key, energy_uj, energy_range)
     energy_total_kwh = (
         round(energy_total_kwh_raw, 5) if energy_total_kwh_raw is not None else None
     )
@@ -904,7 +976,7 @@ async def async_sample(
     process_zombies = _safe_int(data.get("process_zombies"))
     process_peak = None
     if process_total is not None and uptime_seconds is not None:
-        process_peak = process_peak_cache.compute(host, process_total, uptime_seconds)
+        process_peak = process_peak_cache.compute(cache_key, process_total, uptime_seconds)
 
     conntrack_count = _safe_int(data.get("conntrack_count"))
     conntrack_max = _safe_int(data.get("conntrack_max"))
@@ -1018,7 +1090,9 @@ async def async_sample(
         "network_interfaces": network_interfaces,
         "ssh_connect_time_ms": round(timing.get("connect_time_ms", 0), 2),
         "collection_time_ms": round(timing.get("collection_time_ms", 0), 2),
+        "ssh_connection_reused": bool(timing.get("ssh_connection_reused", False)),
         "collection_error": data.get("collection_error"),
+        "collection_error_is_auth": bool(data.get("collection_error_is_auth")),
         "last_collection_failed": bool(data.get("collection_error")),
     }
 
